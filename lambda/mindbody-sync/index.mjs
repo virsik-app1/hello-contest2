@@ -362,6 +362,8 @@ async function listConnectedTenants() {
 
 // Each gym's Mindbody staff login lives in Secrets Manager, never in DynamoDB,
 // the browser, or chat: secret "pulseretain/mindbody/<tenantId>" = {"username","password"}.
+// The secret may also carry "apiKey" (handy for a sandbox test); otherwise the
+// PulseRetain-wide key comes from the MINDBODY_API_KEY env var.
 async function loadCredentials(tenantId) {
   const { SecretsManagerClient, GetSecretValueCommand } = await import("@aws-sdk/client-secrets-manager");
   const sm = new SecretsManagerClient({ region: REGION });
@@ -373,9 +375,6 @@ async function loadCredentials(tenantId) {
 // Invoked by EventBridge Scheduler with {} (sync every connected gym) or
 // {"tenantId": "..."} (one gym, e.g. a manual test run). Not exposed over HTTP.
 export const handler = async (event = {}) => {
-  const apiKey = process.env.MINDBODY_API_KEY;
-  if (!apiKey) throw new Error("MINDBODY_API_KEY not set");
-
   let tenants = await listConnectedTenants();
   if (event.tenantId) tenants = tenants.filter(t => t.tenantId === event.tenantId);
 
@@ -384,6 +383,8 @@ export const handler = async (event = {}) => {
     const { tenantId } = config;
     try {
       const creds = await loadCredentials(tenantId);
+      const apiKey = creds.apiKey || process.env.MINDBODY_API_KEY;
+      if (!apiKey) throw new Error("No Mindbody API key (secret apiKey or MINDBODY_API_KEY)");
       const mb = createMindbodyClient({ apiKey, siteId: config.siteId, username: creds.username, password: creds.password });
       const summary = await syncTenant({ tenantId, config, mb, store: dynamoStore });
       console.log(`mindbody sync ok tenant=${tenantId}`, JSON.stringify(summary));
