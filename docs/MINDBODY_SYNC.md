@@ -79,21 +79,28 @@ No credentials go in the browser, the repo, DynamoDB, or chat.
 4. EventBridge Scheduler: daily at e.g. 3:00 AM America/New_York, target the Lambda,
    payload `{}`. For a manual one-gym test, invoke with `{"tenantId": "<tenantId>"}`.
 
-## Guesses to verify against the Mindbody sandbox
+## Sandbox test results (Dec 25, 2026, site -99)
 
-These are written from memory of the v6 API and have not been run against a live site:
+Run as a test copy of the Lambda against Mindbody's sandbox (4,509 clients).
 
-| Guess | Where |
+| Assumption | Result |
 |---|---|
-| `Authorization` header takes the raw token (some docs show `Bearer <token>`) | `createMindbodyClient.request` |
-| Max page size is 200; `PaginationResponse.TotalResults` gives the total | `listClients` |
-| `/client/activeclientsmemberships` takes repeated `ClientIds` and returns `{ ClientMemberships: [{ ClientId, Memberships }] }` | `activeMemberships` |
-| A past visit counts as attended when `SignedIn` is true; `LateCancelled` bookings don't count as booked ahead | `summarizeVisits` |
-| Negative `AccountBalance` = owes money → counted as 1 missed payment | `mapClientToMember` |
-| Free allowance is ~1,000 calls per site per day | `MAX_VISIT_CALLS_PER_RUN` default |
-| `SendPromotionalTexts` reflects SMS consent (stored only, not yet used) | `mapClientToMember` |
+| `Authorization` header takes the raw token | Confirmed |
+| Page size 200, `PaginationResponse.TotalResults` | Confirmed (23 pages for 4,509 clients) |
+| `/client/activeclientsmemberships` shape | Confirmed; plan names come through (e.g. "Monthly Member", "PIF Member") |
+| `SignedIn` marks an attended visit | Confirmed: it is always the opposite of `Missed`. `AppointmentStatus` disagrees with it on classes, so it is not used |
+| `LateCancelled` future bookings excluded | Confirmed |
+| `SendPromotionalTexts`, `MobilePhone`, `HomeLocation`, `CreationDate` exist | Confirmed |
+| `Active` separates members from ex-members | **Wrong**: true for every client. Fixed: sync only clients with `Status` Active or Suspended who are not prospects (1,146 of 4,509 in the sandbox) |
+| Negative `AccountBalance` = missed payment | **Unreliable**: ~30% of sandbox clients, mostly below -$200. Now off by default; set `MINDBODY_BALANCE_AS_MISSED_PAYMENT=true` once a real gym's data supports it |
+| Call cost | One run = 1 token + 23 client pages + ~6 membership pages + one visits call per member refreshed. 4,509 clients with 50 visit calls took ~90 s |
+
+Still to check with a real gym: pricing of calls over the free allowance (sources
+disagree: 1,000/day vs ~5,000 per cycle), and whether balances mean overdue dues.
 
 ## Not in v1
+
+- Members who stop being current (expire, cancel) stay in PulseRetain with their last synced data; they are not removed or marked as lost yet.
 
 - Owner-facing "Connect Mindbody" screen and sync status in the dashboard.
 - Real missed-payment history (autopay/contract data) and per-plan prices from Mindbody.

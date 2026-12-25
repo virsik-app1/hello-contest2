@@ -5,7 +5,7 @@ import { readFile } from "node:fs/promises";
 import {
   scoreMember, summarizeVisits, pickPlan, mapClientToMember, chooseVisitRefresh,
   summarizeRun, createMindbodyClient, syncTenant, stableMemberId,
-  toStoredMember, fromStoredItem,
+  toStoredMember, fromStoredItem, isCurrentMember,
 } from "./index.mjs";
 
 const NOW = Date.parse("2026-11-25T12:00:00Z");
@@ -53,6 +53,7 @@ test("mapClientToMember builds a stable, scored member and keeps owner-set field
     memberships: [{ Name: "Unlimited Monthly" }],
     existing: { usualVisits: "Mon/Wed", value: 99, risk: "low" },
     planPrices: { "Unlimited Monthly": 159 },
+    balanceAsMissed: true,
   });
   assert.equal(m.id, "mb--99-100015");
   assert.equal(m.plan, "Unlimited Monthly");
@@ -126,7 +127,7 @@ test("syncTenant end to end with fakes", async () => {
   const mb = {
     get callCount() { return calls; },
     authenticate: async () => { calls++; },
-    listClients: async () => { calls++; return [{ Id: "1", FirstName: "New" }, { Id: "2", FirstName: "Kept" }]; },
+    listClients: async () => { calls++; return [{ Id: "1", FirstName: "New", Status: "Active" }, { Id: "2", FirstName: "Kept", Status: "Active" }, { Id: "3", FirstName: "Lead", Status: "Non-Member" }, { Id: "4", FirstName: "P", Status: "Active", IsProspect: true }]; },
     activeMemberships: async () => { calls++; return { "1": [{ Name: "8-Class Pack" }] }; },
     clientVisits: async (id) => { calls++; return id === "1" ? [{ StartDateTime: daysAgo(15), SignedIn: true }] : [{ StartDateTime: daysAgo(30), SignedIn: true }]; },
   };
@@ -140,6 +141,7 @@ test("syncTenant end to end with fakes", async () => {
   assert.equal(b.previousRisk, "low");
   assert.equal(summary.newlyHigh, 1);
   assert.equal(summary.visitCalls, 2);
+  assert.equal(summary.skippedNonMembers, 2);
   assert.equal(saved.state.lastResult, "ok");
 });
 
@@ -161,4 +163,19 @@ test("stored item round-trips: dashboard profile + sync bookkeeping", () => {
   assert.equal(back.risk, m.risk);
   // Item saved by a CSV import (no mbSync) still yields a usable last visit.
   assert.equal(fromStoredItem({ profile: { lastVisitDate: "2026-11-20" } }).lastVisitAt, "2026-11-20T00:00:00.000Z");
+});
+
+test("only current members are synced (sandbox finding)", () => {
+  assert.equal(isCurrentMember({ Status: "Active" }), true);
+  assert.equal(isCurrentMember({ Status: "Suspended" }), true);
+  for (const st of ["Non-Member", "Expired", "Terminated", "None"]) assert.equal(isCurrentMember({ Status: st, Active: true }), false, st);
+  assert.equal(isCurrentMember({ Status: "Active", IsProspect: true }), false);
+  assert.equal(isCurrentMember({ Active: true }), true);   // no Status field: fall back to Active
+  assert.equal(isCurrentMember({ Active: false }), false);
+});
+
+test("negative balance is not a missed payment unless turned on", () => {
+  const base = { siteId: "1", nowMs: NOW, client: { Id: 9, FirstName: "B", AccountBalance: -250, Status: "Active" } };
+  assert.equal(mapClientToMember(base).missedPayments, 0);
+  assert.equal(mapClientToMember({ ...base, balanceAsMissed: true }).missedPayments, 1);
 });

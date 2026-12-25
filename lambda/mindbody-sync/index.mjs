@@ -34,6 +34,25 @@ const CONCURRENCY     = Number(process.env.MINDBODY_CONCURRENCY) || 4;
 const DAY = 86400000;
 
 export const configKey = (tenantId) => `mbsync#${tenantId}`;
+// Mindbody returns every client record: prospects, non-members, expired and
+// terminated memberships included (sandbox: only ~1,150 of 4,509 were current
+// members, and the Active flag was true for all of them). Only current members
+// are worth retaining, so the sync keeps clients whose Status is Active or
+// Suspended and who are not prospects. A client with no Status field falls back
+// to the Active flag.
+const CURRENT_STATUSES = new Set(["Active", "Suspended"]);
+export function isCurrentMember(c) {
+  if (!c || c.IsProspect === true) return false;
+  if (c.Status != null) return CURRENT_STATUSES.has(c.Status);
+  return c.Active !== false;
+}
+
+// A negative AccountBalance is NOT used as a missed payment by default: on the
+// sandbox ~30% of clients had one (most below -$200), which would push far too
+// many members toward "at risk". Set MINDBODY_BALANCE_AS_MISSED_PAYMENT=true to
+// turn it on once a real gym's data shows it means an overdue payment.
+const BALANCE_AS_MISSED = String(process.env.MINDBODY_BALANCE_AS_MISSED_PAYMENT || "") === "true";
+
 export const stableMemberId = (siteId, clientId) => `mb-${siteId}-${clientId}`;
 
 // ═══ SCORING — must stay identical to scoreMember in src/importMembers.js ══════
@@ -66,7 +85,9 @@ function initialsOf(name) {
 const parseTime = (v) => { const t = Date.parse(v || ""); return Number.isNaN(t) ? null : t; };
 
 // From a client's visit list: days since the last ATTENDED visit, and how many
-// future classes are booked. GUESS: a past visit counts as attended when
+// future classes are booked. Checked on the sandbox (Dec 2026): SignedIn is
+// the check-in flag (it is always the opposite of Missed); AppointmentStatus is
+// unreliable for classes. Originally a GUESS: a past visit counts as attended when
 // SignedIn is true; late-cancels/no-shows (SignedIn false) do not.
 export function summarizeVisits(visits, nowMs) {
   let lastMs = null, upcoming = 0;
@@ -99,7 +120,7 @@ export function pickPlan(memberships) {
 // `existing` is the member already stored (if any): fields Mindbody can't give
 // us (monthly value set by the owner, usual schedule) are kept from it.
 // `planPrices` maps plan name → monthly $ (set per gym in the sync config).
-export function mapClientToMember({ siteId, client, visits, memberships, existing, planPrices = {}, nowMs }) {
+export function mapClientToMember({ siteId, client, visits, memberships, existing, planPrices = {}, nowMs, balanceAsMissed = BALANCE_AS_MISSED }) {
   const name = [client.FirstName, client.LastName].filter(Boolean).join(" ").trim() || "Unknown";
   const plan = pickPlan(memberships) || existing?.plan || "Membership";
   const joinedAt = parseTime(client.CreationDate);
@@ -113,9 +134,8 @@ export function mapClientToMember({ siteId, client, visits, memberships, existin
     vs = { lastVisitAt: existing.lastVisitAt, daysSince: Math.max(0, Math.floor((nowMs - Date.parse(existing.lastVisitAt)) / DAY)), classesBooked: existing.classesBooked ?? 0 };
   } else vs = { lastVisitAt: null, daysSince: null, classesBooked: existing?.classesBooked ?? 0 };
 
-  // GUESS: a negative AccountBalance means the client owes money; we count that
-  // as one missed payment until we read autopay/contract history properly.
-  const missedPayments = Number(client.AccountBalance) < 0 ? 1 : 0;
+  // See BALANCE_AS_MISSED above: off by default after the sandbox test.
+  const missedPayments = balanceAsMissed && Number(client.AccountBalance) < 0 ? 1 : 0;
   const value = planPrices[plan] != null ? Math.round(Number(planPrices[plan])) : (existing?.value ?? 0);
   const { score, risk } = scoreMember({ daysSince: vs.daysSince, missedPayments, classesBooked: vs.classesBooked, joinedMonths });
 
@@ -139,7 +159,8 @@ export function mapClientToMember({ siteId, client, visits, memberships, existin
     missedPayments,
     classesBooked: vs.classesBooked,
     location: client.HomeLocation?.Name || existing?.location || "",
-    active: client.Active !== false,
+    active: isCurrentMember(client),
+    mbStatus: client.Status ?? null,
     smsOptIn: client.SendPromotionalTexts ?? null,  // GUESS field name; informational only
     previousRisk: existing?.risk ?? null,
     visitsSyncedAt: visits ? new Date(nowMs).toISOString() : (existing?.visitsSyncedAt ?? null),
@@ -150,7 +171,7 @@ export function mapClientToMember({ siteId, client, visits, memberships, existin
 // first, then the stalest, up to the cap.
 export function chooseVisitRefresh(clients, existingById, siteId, cap) {
   return clients
-    .filter(c => c.Active !== false)
+    .filter(isCurrentMember)
     .map(c => ({ id: String(c.Id), at: parseTime(existingById[stableMemberId(siteId, c.Id)]?.visitsSyncedAt) ?? -1 }))
     .sort((a, b) => a.at - b.at)
     .slice(0, Math.max(0, cap))
@@ -242,10 +263,11 @@ export async function syncTenant({ tenantId, config, mb, store, nowMs = Date.now
   // Full pull every run for v1 (rosters are small). Incremental pulls via
   // LastModifiedDate are supported by listClients but visits don't change a
   // client's modified date, so a full list is what lets us refresh visits.
-  const clients = await mb.listClients();
+  const allClients = await mb.listClients();
+  const clients = allClients.filter(isCurrentMember);
   const existingById = await store.loadMembers(tenantId);
 
-  const activeIds = clients.filter(c => c.Active !== false).map(c => String(c.Id));
+  const activeIds = clients.map(c => String(c.Id));
   const memberships = activeIds.length ? await mb.activeMemberships(activeIds) : {};
 
   const refreshIds = new Set(chooseVisitRefresh(clients, existingById, siteId, MAX_VISIT_CALLS));
@@ -267,7 +289,7 @@ export async function syncTenant({ tenantId, config, mb, store, nowMs = Date.now
   }));
 
   await store.upsertMembers(tenantId, members);
-  const summary = { ...summarizeRun(members), visitCalls: refreshIds.size, apiCalls: mb.callCount };
+  const summary = { ...summarizeRun(members), skippedNonMembers: allClients.length - clients.length, visitCalls: refreshIds.size, apiCalls: mb.callCount };
   await store.saveSyncState(tenantId, { lastSyncAt: new Date(nowMs).toISOString(), lastResult: "ok", summary });
   return summary;
 }
@@ -303,7 +325,7 @@ async function scanAll(params) {
 // shape the dashboard expects (its cleaner drops unknown profile fields).
 const PROFILE_FIELDS = ["id", "name", "initials", "plan", "lastVisit", "usualVisits", "risk", "score", "value",
   "email", "phone", "joinedMonths", "missedPayments", "classesBooked", "location", "source", "externalId", "lastVisitDate"];
-const SYNC_FIELDS = ["siteId", "lastVisitAt", "visitsSyncedAt", "active", "smsOptIn"];
+const SYNC_FIELDS = ["siteId", "lastVisitAt", "visitsSyncedAt", "active", "mbStatus", "smsOptIn"];
 const capStr = (v) => (typeof v === "string" ? v.slice(0, 200) : v);
 
 // Split a synced member into the stored { profile, mbSync } pair.
