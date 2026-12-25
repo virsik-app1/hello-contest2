@@ -91,9 +91,9 @@ Run as a test copy of the Lambda against Mindbody's sandbox (4,509 clients).
 | `SignedIn` marks an attended visit | Confirmed: it is always the opposite of `Missed`. `AppointmentStatus` disagrees with it on classes, so it is not used |
 | `LateCancelled` future bookings excluded | Confirmed |
 | `SendPromotionalTexts`, `MobilePhone`, `HomeLocation`, `CreationDate` exist | Confirmed |
-| `Active` separates members from ex-members | **Wrong**: true for every client. Fixed: sync only clients with `Status` Active or Suspended who are not prospects (1,146 of 4,509 in the sandbox) |
+| `Active` separates members from ex-members | **Wrong**: true for every client. Fixed: sync only clients with `Status` Active or Suspended who are not prospects (1,142 of 4,509 in the sandbox) |
 | Negative `AccountBalance` = missed payment | **Unreliable**: ~30% of sandbox clients, mostly below -$200. Now off by default; set `MINDBODY_BALANCE_AS_MISSED_PAYMENT=true` once a real gym's data supports it |
-| Call cost | One run = 1 token + 23 client pages + ~6 membership pages + one visits call per member refreshed. 4,509 clients with 50 visit calls took ~90 s |
+| Call cost | One run = 1 token + 23 client pages + ~6 membership pages + one visits call per member refreshed. 4,509 clients with 50 visit calls took ~90 s; the fixed run (1,142 members, 800 visit calls) made 830 calls in ~2 min, so one gym nearly uses a 1,000-a-day allowance |
 
 Still to check with a real gym: pricing of calls over the free allowance (sources
 disagree: 1,000/day vs ~5,000 per cycle), and whether balances mean overdue dues.
